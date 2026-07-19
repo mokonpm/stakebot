@@ -47,3 +47,7 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Bot – never commit real session cookies
+bot/cookies.json
+bot/debug_*.png
