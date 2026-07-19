@@ -130,7 +130,11 @@ async def claim_drop() -> bool:
         return False
 
     async with async_playwright() as pw:
+        # Use the system Chromium (fully linked against Nix libs) instead of
+        # Playwright's bundled headless-shell, which is missing shared libs on NixOS.
+        SYSTEM_CHROMIUM = "/nix/store/qa9cnw4v5xkxyip6mb9kxqfq1z4x2dx1-chromium-138.0.7204.100/bin/chromium"
         browser = await pw.chromium.launch(
+            executable_path=SYSTEM_CHROMIUM,
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
@@ -150,6 +154,11 @@ async def claim_drop() -> bool:
 
             playwright_cookies = []
             for c in raw_cookies:
+                # Skip strings, comments, or anything that isn't a cookie dict
+                if not isinstance(c, dict):
+                    continue
+                if c.get("name", "").startswith("_comment") or not c.get("name"):
+                    continue
                 cookie: dict = {
                     "name":     c.get("name", ""),
                     "value":    c.get("value", ""),
@@ -163,6 +172,11 @@ async def claim_drop() -> bool:
                 if exp:
                     cookie["expires"] = float(exp)
                 playwright_cookies.append(cookie)
+
+            if not playwright_cookies:
+                log.error("No valid cookies found in cookies.json – replace it with your Cookie-Editor export")
+                discord_notify("⚠️ **cookies.json is empty or still has the placeholder** – paste your real Cookie-Editor export.", color=0xFF0000)
+                return False
 
             await context.add_cookies(playwright_cookies)
             log.info(f"Loaded {len(playwright_cookies)} cookies")

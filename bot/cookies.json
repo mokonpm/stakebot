@@ -1,14 +1,1 @@
-[
-  {
-    "_comment": "Export your cookies from stakecruncher.com using the Cookie-Editor browser extension.",
-    "_comment2": "Go to stakecruncher.com → open Cookie-Editor → click Export → paste the JSON here (replacing this whole file).",
-    "name": "example_session",
-    "value": "your_cookie_value_here",
-    "domain": ".stakecruncher.com",
-    "path": "/",
-    "secure": true,
-    "httpOnly": true,
-    "sameSite": "Lax",
-    "expirationDate": 9999999999
-  }
-]
+{"url":"https://stakecruncher.com","cookies":[{"domain":"stakecruncher.com","hostOnly":true,"httpOnly":false,"name":"csrf","path":"/","sameSite":"lax","secure":true,"session":true,"storeId":"0","value":"7e95a8185d3d43fa2daa20916f108441116d24b22735d457"},{"domain":"stakecruncher.com","expirationDate":1784534690.59757,"hostOnly":true,"httpOnly":false,"name":"sc_fp","path":"/","sameSite":"lax","secure":false,"session":false,"storeId":"0","value":""},{"domain":"stakecruncher.com","expirationDate":1785053088.591889,"hostOnly":true,"httpOnly":true,"name":"faucet_session","path":"/","sameSite":"lax","secure":true,"session":false,"storeId":"0","value":"522a5ae6281255b219ed23f475f83dc1410f8fa6f28c8d80467f711825372480"}]}
