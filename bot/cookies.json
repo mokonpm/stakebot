@@ -1,0 +1,14 @@
+[
+  {
+    "_comment": "Export your cookies from stakecruncher.com using the Cookie-Editor browser extension.",
+    "_comment2": "Go to stakecruncher.com → open Cookie-Editor → click Export → paste the JSON here (replacing this whole file).",
+    "name": "example_session",
+    "value": "your_cookie_value_here",
+    "domain": ".stakecruncher.com",
+    "path": "/",
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "Lax",
+    "expirationDate": 9999999999
+  }
+]

@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""
+StakeCruncher Drop Claimer Bot
+Automatically claims drops on stakecruncher.com every 60-80 minutes.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import random
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+
+# ── Config ────────────────────────────────────────────────────────────────────
+CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
+CAPTCHA_API_BASE    = "https://captcha.draxon.one"
+TARGET_URL          = "https://stakecruncher.com"
+COOKIES_FILE        = Path(__file__).parent / "cookies.json"
+MIN_INTERVAL        = 60 * 60   # 60 minutes in seconds
+MAX_INTERVAL        = 80 * 60   # 80 minutes in seconds
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-7s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger("dropclaimer")
+
+
+# ── Discord notifications ─────────────────────────────────────────────────────
+def discord_notify(message: str, color: int = 0x00FF00) -> None:
+    """Send an embed message to the configured Discord webhook."""
+    if not DISCORD_WEBHOOK_URL:
+        return
+    try:
+        payload = {
+            "embeds": [{
+                "title": "🎰 StakeCruncher Drop Bot",
+                "description": message,
+                "color": color,
+                "timestamp": datetime.utcnow().isoformat(),
+                "footer": {"text": "stakecruncher.com auto-claimer"},
+            }]
+        }
+        r = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+        if r.status_code not in (200, 204):
+            log.warning(f"Discord notify failed: {r.status_code} {r.text[:200]}")
+    except Exception as exc:
+        log.warning(f"Discord notify error: {exc}")
+
+
+# ── Captcha solver (draxon.one / NopeCHA-compatible) ──────────────────────────
+def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
+    """
+    Submit an hCaptcha task to captcha.draxon.one and poll for the token.
+    Returns the h-captcha-response token string, or None on failure.
+    """
+    log.info(f"[CAPTCHA] Submitting hCaptcha task  sitekey={sitekey[:12]}…")
+    try:
+        resp = requests.post(
+            f"{CAPTCHA_API_BASE}/token",
+            json={
+                "key":     CAPTCHA_API_KEY,
+                "type":    "hcaptcha",
+                "url":     page_url,
+                "sitekey": sitekey,
+            },
+            timeout=30,
+        )
+        data = resp.json()
+        log.info(f"[CAPTCHA] Submit response: {data}")
+    except Exception as exc:
+        log.error(f"[CAPTCHA] Submit error: {exc}")
+        return None
+
+    # Some APIs return the token directly without a task ID
+    if data.get("token") or data.get("solution"):
+        token = data.get("token") or data.get("solution")
+        log.info("[CAPTCHA] Token received immediately")
+        return token
+
+    task_id = data.get("id") or data.get("task_id") or data.get("taskId")
+    if not task_id:
+        log.error(f"[CAPTCHA] No task ID or token in response: {data}")
+        return None
+
+    # Poll up to 3 minutes (60 × 3 s)
+    log.info(f"[CAPTCHA] Polling  task_id={task_id}")
+    for attempt in range(60):
+        time.sleep(3)
+        try:
+            poll = requests.get(
+                f"{CAPTCHA_API_BASE}/token",
+                params={"key": CAPTCHA_API_KEY, "id": task_id},
+                timeout=15,
+            )
+            pdata = poll.json()
+            token = pdata.get("token") or pdata.get("solution")
+            if token:
+                log.info(f"[CAPTCHA] Solved after {(attempt + 1) * 3}s")
+                return token
+            status = pdata.get("status", "pending")
+            log.info(f"[CAPTCHA]   attempt {attempt + 1}/60 – status={status}")
+        except Exception as exc:
+            log.warning(f"[CAPTCHA]   poll error: {exc}")
+
+    log.error("[CAPTCHA] Timed out after 3 minutes")
+    return None
+
+
+# ── Main claim session ────────────────────────────────────────────────────────
+async def claim_drop() -> bool:
+    log.info("═" * 60)
+    log.info("Starting drop claim session")
+    log.info("═" * 60)
+
+    if not COOKIES_FILE.exists():
+        log.error(f"cookies.json not found at {COOKIES_FILE}")
+        log.error("Export your cookies from Cookie-Editor and save them as bot/cookies.json")
+        discord_notify("⚠️ **cookies.json missing** – bot cannot authenticate.", color=0xFF0000)
+        return False
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 720},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+        )
+
+        try:
+            # ── Load cookies ──────────────────────────────────────────────────
+            with open(COOKIES_FILE) as f:
+                raw_cookies = json.load(f)
+
+            playwright_cookies = []
+            for c in raw_cookies:
+                cookie: dict = {
+                    "name":     c.get("name", ""),
+                    "value":    c.get("value", ""),
+                    "domain":   c.get("domain", ".stakecruncher.com"),
+                    "path":     c.get("path", "/"),
+                    "secure":   bool(c.get("secure", False)),
+                    "httpOnly": bool(c.get("httpOnly", False)),
+                    "sameSite": c.get("sameSite", "Lax"),
+                }
+                exp = c.get("expirationDate") or c.get("expires")
+                if exp:
+                    cookie["expires"] = float(exp)
+                playwright_cookies.append(cookie)
+
+            await context.add_cookies(playwright_cookies)
+            log.info(f"Loaded {len(playwright_cookies)} cookies")
+
+            page = await context.new_page()
+
+            # ── Navigate ──────────────────────────────────────────────────────
+            log.info(f"Navigating to {TARGET_URL} …")
+            await page.goto(TARGET_URL, wait_until="networkidle", timeout=60_000)
+            await asyncio.sleep(3)
+
+            # ── Click "Claim your drop" ───────────────────────────────────────
+            claim_selectors = [
+                "button:has-text('Claim your drop')",
+                "button:has-text('Claim Your Drop')",
+                "button:has-text('claim your drop')",
+                "[class*='drop'] button",
+                "button[class*='claim']",
+            ]
+            claim_btn = None
+            for sel in claim_selectors:
+                try:
+                    claim_btn = await page.wait_for_selector(sel, timeout=10_000)
+                    if claim_btn:
+                        break
+                except Exception:
+                    continue
+
+            if not claim_btn:
+                log.error("Could not locate 'Claim your drop' button")
+                await page.screenshot(path="bot/debug_no_claim.png")
+                discord_notify(
+                    "⚠️ **Claim your drop** button not found.\n"
+                    "Are you still logged in?  Check `bot/debug_no_claim.png`.",
+                    color=0xFF9900,
+                )
+                return False
+
+            outer_html = await claim_btn.evaluate("el => el.outerHTML")
+            log.info(f"Claim button outerHTML: {outer_html}")
+
+            log.info("Clicking 'Claim your drop' …")
+            await claim_btn.click()
+            await asyncio.sleep(2)
+
+            # ── hCaptcha detection & solving ──────────────────────────────────
+            captcha_present = False
+            try:
+                await page.wait_for_selector(
+                    "iframe[src*='hcaptcha'], iframe[data-hcaptcha-widget-id]",
+                    timeout=6_000,
+                )
+                captcha_present = True
+            except Exception:
+                # Check frames directly
+                for frame in page.frames:
+                    if "hcaptcha" in frame.url:
+                        captcha_present = True
+                        break
+
+            if captcha_present:
+                log.info("[CAPTCHA] hCaptcha detected")
+                discord_notify("🔐 hCaptcha detected – solving via captcha.draxon.one…", color=0xFFFF00)
+
+                # Extract sitekey
+                sitekey: str = await page.evaluate("""() => {
+                    // 1. data-sitekey attribute
+                    const el = document.querySelector('[data-sitekey]');
+                    if (el) return el.getAttribute('data-sitekey');
+
+                    // 2. hcaptcha iframe src param
+                    const iframe = document.querySelector('iframe[src*="sitekey="]');
+                    if (iframe) {
+                        try { return new URL(iframe.src).searchParams.get('sitekey'); } catch(e) {}
+                    }
+
+                    // 3. Script text search
+                    for (const s of document.querySelectorAll('script')) {
+                        const m = (s.textContent || '').match(/sitekey['":\\s]+([0-9a-f-]{36})/i);
+                        if (m) return m[1];
+                    }
+                    return null;
+                }""")
+                log.info(f"[CAPTCHA] Extracted sitekey: {sitekey}")
+
+                if not sitekey:
+                    log.warning("[CAPTCHA] Could not auto-extract sitekey – using placeholder")
+                    sitekey = "00000000-0000-0000-0000-000000000000"
+
+                token = solve_hcaptcha(sitekey, TARGET_URL)
+                if not token:
+                    log.error("Captcha solving failed – aborting this session")
+                    discord_notify("❌ Captcha solve **failed**.", color=0xFF0000)
+                    return False
+
+                # Inject token into page
+                await page.evaluate("""(token) => {
+                    // Method 1: fill textarea
+                    const ta = document.querySelector(
+                        'textarea[name="h-captcha-response"], [name="h-captcha-response"]'
+                    );
+                    if (ta) {
+                        Object.getOwnPropertyDescriptor(
+                            window.HTMLTextAreaElement.prototype, 'value'
+                        ).set.call(ta, token);
+                        ta.dispatchEvent(new Event('input',  { bubbles: true }));
+                        ta.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    // Method 2: hcaptcha global callback
+                    const callbacks = [
+                        window.hcaptchaOnLoad,
+                        window.onSuccessCallback,
+                        window.__hcaptchaCallback,
+                    ];
+                    callbacks.forEach(cb => { try { if (cb) cb(token); } catch(e) {} });
+                    // Method 3: custom event some sites listen to
+                    document.dispatchEvent(
+                        new CustomEvent('hcaptcha-solved', { detail: { token } })
+                    );
+                }""", token)
+                log.info("[CAPTCHA] Token injected successfully")
+                await asyncio.sleep(4)
+            else:
+                log.info("No hCaptcha detected – continuing")
+
+            # ── Wait for multiplier animation ─────────────────────────────────
+            # The site picks the multiplier automatically via animation.
+            # We wait for it to settle before clicking Bank it!
+            log.info("Waiting for multiplier animation to finish (10 s) …")
+            await asyncio.sleep(10)
+
+            # Log reward/multiplier element
+            try:
+                for sel in [
+                    "[class*='multiplier']",
+                    "[class*='reward']",
+                    "[class*='prize']",
+                    "[class*='win']",
+                    "[class*='amount']",
+                ]:
+                    el = await page.query_selector(sel)
+                    if el:
+                        mult_html = await el.evaluate("el => el.outerHTML")
+                        mult_text = await el.inner_text()
+                        log.info(f"Reward multiplier outerHTML: {mult_html}")
+                        log.info(f"Reward multiplier text: {mult_text.strip()}")
+                        break
+            except Exception:
+                pass
+
+            # ── Click "Bank it!" ──────────────────────────────────────────────
+            bank_selectors = [
+                "button:has-text('Bank it!')",
+                "button:has-text('Bank It!')",
+                "button:has-text('Bank it')",
+                "button:has-text('BANK IT')",
+                "button:has-text('0.01')",
+                "[class*='bank'] button",
+                "button[class*='bank']",
+            ]
+            bank_btn = None
+            for sel in bank_selectors:
+                try:
+                    bank_btn = await page.wait_for_selector(sel, timeout=15_000)
+                    if bank_btn:
+                        break
+                except Exception:
+                    continue
+
+            if not bank_btn:
+                log.error("Could not locate 'Bank it!' button")
+                await page.screenshot(path="bot/debug_no_bank.png")
+                discord_notify(
+                    "⚠️ **Bank it!** button not found.\nCheck `bot/debug_no_bank.png`.",
+                    color=0xFF9900,
+                )
+                return False
+
+            bank_html = await bank_btn.evaluate("el => el.outerHTML")
+            log.info(f"Bank it button outerHTML: {bank_html}")
+
+            log.info("Clicking 'Bank it!' …")
+            await bank_btn.click()
+            await asyncio.sleep(4)
+
+            # ── Extract final reward ──────────────────────────────────────────
+            reward_text = "?"
+            reward_html = ""
+            for sel in [
+                "[class*='reward']",
+                "[class*='amount']",
+                "[class*='prize']",
+                "[class*='win']",
+                "[class*='payout']",
+            ]:
+                try:
+                    el = await page.query_selector(sel)
+                    if el:
+                        reward_text = (await el.inner_text()).strip()
+                        reward_html = await el.evaluate("el => el.outerHTML")
+                        log.info(f"Reward element outerHTML: {reward_html}")
+                        break
+                except Exception:
+                    pass
+
+            log.info(f"✅  Drop claimed!  Reward: {reward_text}")
+            discord_notify(
+                f"✅ **Drop claimed!**\n"
+                f"💰 Reward: `{reward_text}`\n"
+                f"🕐 `{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC`",
+                color=0x00FF00,
+            )
+            return True
+
+        except PlaywrightTimeoutError as exc:
+            log.error(f"Playwright timeout: {exc}")
+            discord_notify(f"❌ Timeout error:\n```{exc}```", color=0xFF0000)
+            return False
+        except Exception as exc:
+            log.error(f"Unexpected error: {exc}", exc_info=True)
+            discord_notify(f"❌ Unexpected error:\n```{exc}```", color=0xFF0000)
+            return False
+        finally:
+            await context.close()
+            await browser.close()
+            log.info("Browser closed")
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+async def main() -> None:
+    # Validate config
+    if not CAPTCHA_API_KEY:
+        log.error("CAPTCHA_API_KEY environment variable is not set.")
+        sys.exit(1)
+
+    if not DISCORD_WEBHOOK_URL:
+        log.warning("DISCORD_WEBHOOK_URL not set – Discord notifications are disabled")
+
+    log.info("╔══════════════════════════════════════════════╗")
+    log.info("║   StakeCruncher Drop Claimer  v1.0           ║")
+    log.info("╚══════════════════════════════════════════════╝")
+    log.info(f"  Interval : {MIN_INTERVAL//60}–{MAX_INTERVAL//60} minutes (random)")
+    log.info(f"  Captcha  : captcha.draxon.one")
+    log.info(f"  Cookies  : {COOKIES_FILE}")
+    log.info(f"  Discord  : {'enabled' if DISCORD_WEBHOOK_URL else 'disabled'}")
+
+    discord_notify(
+        "🚀 **Bot started!**\n"
+        f"Running drop claimer loop every **{MIN_INTERVAL//60}–{MAX_INTERVAL//60} minutes**.",
+        color=0x0099FF,
+    )
+
+    session = 0
+    while True:
+        session += 1
+        log.info(f"── Session #{session} ──────────────────────────────────")
+        success = await claim_drop()
+
+        interval = random.randint(MIN_INTERVAL, MAX_INTERVAL)
+        mins, secs = divmod(interval, 60)
+        log.info(f"Session #{session} done  (success={success})")
+        log.info(f"Next run in {mins}m {secs}s …")
+        discord_notify(
+            f"⏰ Session **#{session}** complete.\nNext claim in **{mins} min {secs} sec**.",
+            color=0x0099FF if success else 0xFF9900,
+        )
+        await asyncio.sleep(interval)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

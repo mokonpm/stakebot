@@ -1,9 +1,11 @@
-# [Project name]
+# StakeCruncher Drop Claimer
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+Automated bot that claims the daily drop on stakecruncher.com every 60–80 minutes, solves hCaptcha via captcha.draxon.one, banks the reward, and notifies Discord.
 
 ## Run & Operate
 
+- **Start the bot** → use the **"Drop Claimer Bot"** workflow in the Run panel, or:
+  `cd bot && python3 bot.py`
 - `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
@@ -30,11 +32,18 @@ _Populate as you build — non-obvious choices a reader couldn't infer from the 
 
 ## Product
 
-_Describe the high-level user-facing capabilities of this app once they exist._
+Python bot (`bot/bot.py`) that:
+1. Loads cookies from `bot/cookies.json` and opens stakecruncher.com in headless Chrome
+2. Clicks "Claim your drop", solves any hCaptcha via captcha.draxon.one API
+3. Waits for the multiplier animation, clicks "Bank it!"
+4. Sends a Discord embed notification with the reward amount
+5. Sleeps a random 60–80 min interval and repeats indefinitely
 
 ## User preferences
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
+- Captcha solving service: captcha.draxon.one (NopeCHA-compatible API)
+- Multiplier strategy: highest available (auto-selected by site animation)
+- Discord notifications: webhook only
 
 ## Gotchas
 
