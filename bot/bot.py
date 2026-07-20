@@ -75,9 +75,10 @@ def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
             json={
                 "clientKey": CAPTCHA_API_KEY,
                 "task": {
-                    "type":       "HcaptchaTaskProxyless",
-                    "websiteURL": page_url,
-                    "websiteKey": sitekey,
+                    "type":        "HcaptchaTaskProxyless",
+                    "websiteURL":  page_url,
+                    "websiteKey":  sitekey,
+                    "isInvisible": True,
                 },
             },
             timeout=30,
