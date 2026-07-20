@@ -152,6 +152,12 @@ async def claim_drop() -> bool:
             with open(COOKIES_FILE) as f:
                 raw_cookies = json.load(f)
 
+            # Handle both export formats:
+            # - Cookie-Editor "Export as JSON": plain list [{...}, ...]
+            # - Cookie-Editor "Export" (default): {"url": "...", "cookies": [...]}
+            if isinstance(raw_cookies, dict) and "cookies" in raw_cookies:
+                raw_cookies = raw_cookies["cookies"]
+
             playwright_cookies = []
             for c in raw_cookies:
                 # Skip strings, comments, or anything that isn't a cookie dict
@@ -159,6 +165,12 @@ async def claim_drop() -> bool:
                     continue
                 if c.get("name", "").startswith("_comment") or not c.get("name"):
                     continue
+                # Playwright requires sameSite in title-case (Strict|Lax|None);
+                # Cookie-Editor exports lowercase ("lax"). Normalize here.
+                same_site_raw = c.get("sameSite", "Lax") or "Lax"
+                same_site = same_site_raw.capitalize()
+                if same_site not in ("Strict", "Lax", "None"):
+                    same_site = "Lax"
                 cookie: dict = {
                     "name":     c.get("name", ""),
                     "value":    c.get("value", ""),
@@ -166,7 +178,7 @@ async def claim_drop() -> bool:
                     "path":     c.get("path", "/"),
                     "secure":   bool(c.get("secure", False)),
                     "httpOnly": bool(c.get("httpOnly", False)),
-                    "sameSite": c.get("sameSite", "Lax"),
+                    "sameSite": same_site,
                 }
                 exp = c.get("expirationDate") or c.get("expires")
                 if exp:
