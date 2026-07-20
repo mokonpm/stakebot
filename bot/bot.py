@@ -197,7 +197,7 @@ async def claim_drop() -> bool:
 
             # ── Navigate ──────────────────────────────────────────────────────
             log.info(f"Navigating to {TARGET_URL} …")
-            await page.goto(TARGET_URL, wait_until="networkidle", timeout=60_000)
+            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60_000)
             await asyncio.sleep(3)
 
             # ── Click "Claim your drop" ───────────────────────────────────────
