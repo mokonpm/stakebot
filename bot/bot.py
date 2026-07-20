@@ -16,6 +16,7 @@ from pathlib import Path
 
 import requests
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright_stealth import Stealth
 
 # ── Config ────────────────────────────────────────────────────────────────────
 CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
@@ -209,6 +210,10 @@ async def claim_drop() -> bool:
 
             page = await context.new_page()
 
+            # Apply stealth patches so hCaptcha's invisible mode doesn't flag
+            # us as a headless bot and auto-passes the challenge.
+            await Stealth().apply_stealth_async(page)
+
             # ── Navigate ──────────────────────────────────────────────────────
             log.info(f"Navigating to {TARGET_URL} …")
             await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60_000)
@@ -264,69 +269,74 @@ async def claim_drop() -> bool:
                         break
 
             if captcha_present:
-                log.info("[CAPTCHA] hCaptcha detected")
-                discord_notify("🔐 hCaptcha detected – solving via captcha.draxon.one…", color=0xFFFF00)
+                log.info("[CAPTCHA] hCaptcha detected (invisible)")
+                discord_notify("🔐 hCaptcha detected – waiting for auto-resolve…", color=0xFFFF00)
 
-                # Extract sitekey — try several methods in order of reliability
-                import re as _re
-                from urllib.parse import urlparse, parse_qs as _parse_qs
-                sitekey: str | None = None
-
-                # Method 1: UUID pattern in page HTML source (most reliable for
-                # sites that embed the sitekey directly in their JS/HTML)
-                html_src = await page.content()
-                uuid_re = _re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', _re.I)
-                for candidate in uuid_re.findall(html_src):
-                    # Skip all-zero placeholder
-                    if candidate.replace('-', '').replace('0', ''):
-                        sitekey = candidate
-                        log.info(f"[CAPTCHA] sitekey from page source: {sitekey}")
-                        break
-
-                # Method 2: data-sitekey attribute in DOM
-                if not sitekey:
-                    sitekey = await page.evaluate("""() => {
-                        const el = document.querySelector('[data-sitekey]');
-                        if (el) return el.getAttribute('data-sitekey');
-                        const iframe = document.querySelector('iframe[src*="sitekey="]');
-                        if (iframe) {
-                            try { return new URL(iframe.src).searchParams.get('sitekey'); } catch(e) {}
+                # ── Strategy 1: wait for native auto-complete ─────────────────
+                # Invisible hCaptcha fires its callback automatically when the
+                # browser passes signal checks.  Since we run with real session
+                # cookies the challenge often resolves on its own within ~20 s.
+                # We poll the hidden response field and all known callback slots.
+                token: str | None = None
+                log.info("[CAPTCHA] Waiting up to 30s for native auto-complete …")
+                for _tick in range(30):
+                    await asyncio.sleep(1)
+                    token = await page.evaluate("""() => {
+                        // Check the hidden response textarea hCaptcha populates
+                        for (const sel of [
+                            'textarea[name="h-captcha-response"]',
+                            '[name="h-captcha-response"]',
+                            'textarea[id*="hcaptcha"]',
+                        ]) {
+                            const el = document.querySelector(sel);
+                            if (el && el.value && el.value.length > 20) return el.value;
                         }
-                        for (const s of document.querySelectorAll('script')) {
-                            const m = (s.textContent || '').match(/sitekey['":\\s]+([0-9a-f-]{36})/i);
-                            if (m) return m[1];
-                        }
+                        // Some sites expose the token on window directly
+                        if (window.__hcaptchaToken && window.__hcaptchaToken.length > 20)
+                            return window.__hcaptchaToken;
                         return null;
                     }""")
+                    if token:
+                        log.info(f"[CAPTCHA] Native auto-complete token received after {_tick + 1}s ✅")
+                        break
 
-                # Method 3: sitekey= query param in any hcaptcha frame URL
-                if not sitekey:
-                    for frame in page.frames:
-                        if "hcaptcha.com" in frame.url and "sitekey=" in frame.url:
-                            try:
-                                qs = _parse_qs(urlparse(frame.url).query)
-                                sitekey = (qs.get("sitekey") or [None])[0]
-                                if sitekey:
-                                    log.info(f"[CAPTCHA] sitekey from frame URL: {sitekey}")
-                                    break
-                            except Exception:
-                                pass
-
-                log.info(f"[CAPTCHA] Extracted sitekey: {sitekey}")
-
-                if not sitekey:
-                    log.warning("[CAPTCHA] Could not auto-extract sitekey – using placeholder")
-                    sitekey = "00000000-0000-0000-0000-000000000000"
-
-                token = solve_hcaptcha(sitekey, TARGET_URL)
+                # ── Strategy 2: DraxonSolver (fallback) ───────────────────────
+                # Only reached if the browser couldn't auto-resolve.
+                # NOTE: DraxonSolver loads the page without session cookies, so
+                # the captcha widget may not render for their workers.  This
+                # fallback is kept for completeness but may not work for sites
+                # that require an authenticated session to show the challenge.
                 if not token:
-                    log.error("Captcha solving failed – aborting this session")
-                    discord_notify("❌ Captcha solve **failed**.", color=0xFF0000)
+                    log.warning("[CAPTCHA] Native auto-complete timed out – trying DraxonSolver …")
+                    import re as _re
+                    from urllib.parse import urlparse, parse_qs as _parse_qs
+                    sitekey: str | None = None
+
+                    html_src = await page.content()
+                    uuid_re = _re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', _re.I)
+                    for candidate in uuid_re.findall(html_src):
+                        if candidate.replace('-', '').replace('0', ''):
+                            sitekey = candidate
+                            break
+
+                    if not sitekey:
+                        sitekey = await page.evaluate("""() => {
+                            const el = document.querySelector('[data-sitekey]');
+                            if (el) return el.getAttribute('data-sitekey');
+                            return null;
+                        }""")
+
+                    log.info(f"[CAPTCHA] sitekey: {sitekey}")
+                    if sitekey:
+                        token = solve_hcaptcha(sitekey, TARGET_URL)
+
+                if not token:
+                    log.error("[CAPTCHA] All solve strategies failed – aborting session")
+                    discord_notify("❌ Captcha solve **failed** (native + DraxonSolver both timed out).", color=0xFF0000)
                     return False
 
-                # Inject token into page
+                # ── Inject token ──────────────────────────────────────────────
                 await page.evaluate("""(token) => {
-                    // Method 1: fill textarea
                     const ta = document.querySelector(
                         'textarea[name="h-captcha-response"], [name="h-captcha-response"]'
                     );
@@ -337,19 +347,17 @@ async def claim_drop() -> bool:
                         ta.dispatchEvent(new Event('input',  { bubbles: true }));
                         ta.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                    // Method 2: hcaptcha global callback
                     const callbacks = [
                         window.hcaptchaOnLoad,
                         window.onSuccessCallback,
                         window.__hcaptchaCallback,
                     ];
                     callbacks.forEach(cb => { try { if (cb) cb(token); } catch(e) {} });
-                    // Method 3: custom event some sites listen to
                     document.dispatchEvent(
                         new CustomEvent('hcaptcha-solved', { detail: { token } })
                     );
                 }""", token)
-                log.info("[CAPTCHA] Token injected successfully")
+                log.info("[CAPTCHA] Token injected ✅")
                 await asyncio.sleep(4)
             else:
                 log.info("No hCaptcha detected – continuing")
