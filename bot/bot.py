@@ -20,7 +20,7 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 # ── Config ────────────────────────────────────────────────────────────────────
 CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-CAPTCHA_API_BASE    = "https://captcha.draxon.one"
+CAPTCHA_API_BASE    = "https://captcha.draxon.one/v1"
 TARGET_URL          = "https://stakecruncher.com"
 COOKIES_FILE        = Path(__file__).parent / "cookies.json"
 MIN_INTERVAL        = 60 * 60   # 60 minutes in seconds
@@ -61,54 +61,67 @@ def discord_notify(message: str, color: int = 0x00FF00) -> None:
 # ── Captcha solver (draxon.one / NopeCHA-compatible) ──────────────────────────
 def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
     """
-    Submit an hCaptcha task to captcha.draxon.one and poll for the token.
-    Returns the h-captcha-response token string, or None on failure.
+    Submit an hCaptcha task to captcha.draxon.one (DraxonSolver v1 API) and
+    poll for the token.  Returns the h-captcha-response token string, or None.
+
+    API docs: https://captcha.draxon.one/docs
+      POST /v1/tasks          → { taskId }
+      GET  /v1/tasks/{id}     → { status, solution.gRecaptchaResponse }
     """
     log.info(f"[CAPTCHA] Submitting hCaptcha task  sitekey={sitekey[:12]}…")
     try:
         resp = requests.post(
-            f"{CAPTCHA_API_BASE}/token",
+            f"{CAPTCHA_API_BASE}/tasks",
             json={
-                "key":     CAPTCHA_API_KEY,
-                "type":    "hcaptcha",
-                "url":     page_url,
-                "sitekey": sitekey,
+                "clientKey": CAPTCHA_API_KEY,
+                "task": {
+                    "type":       "HcaptchaTaskProxyless",
+                    "websiteURL": page_url,
+                    "websiteKey": sitekey,
+                },
             },
             timeout=30,
         )
+        log.info(f"[CAPTCHA] Submit HTTP {resp.status_code}  body={resp.text[:300]!r}")
+        if not resp.text.strip():
+            log.error("[CAPTCHA] Empty response from API – check CAPTCHA_API_KEY")
+            return None
         data = resp.json()
-        log.info(f"[CAPTCHA] Submit response: {data}")
     except Exception as exc:
         log.error(f"[CAPTCHA] Submit error: {exc}")
         return None
 
-    # Some APIs return the token directly without a task ID
-    if data.get("token") or data.get("solution"):
-        token = data.get("token") or data.get("solution")
-        log.info("[CAPTCHA] Token received immediately")
-        return token
-
-    task_id = data.get("id") or data.get("task_id") or data.get("taskId")
-    if not task_id:
-        log.error(f"[CAPTCHA] No task ID or token in response: {data}")
+    if data.get("errorId", 0) != 0:
+        log.error(f"[CAPTCHA] API error: {data}")
         return None
 
+    task_id = data.get("taskId")
+    if not task_id:
+        log.error(f"[CAPTCHA] No taskId in response: {data}")
+        return None
+
+    log.info(f"[CAPTCHA] Polling  taskId={task_id}")
     # Poll up to 3 minutes (60 × 3 s)
-    log.info(f"[CAPTCHA] Polling  task_id={task_id}")
     for attempt in range(60):
         time.sleep(3)
         try:
             poll = requests.get(
-                f"{CAPTCHA_API_BASE}/token",
-                params={"key": CAPTCHA_API_KEY, "id": task_id},
+                f"{CAPTCHA_API_BASE}/tasks/{task_id}",
+                params={"clientKey": CAPTCHA_API_KEY},
                 timeout=15,
             )
             pdata = poll.json()
-            token = pdata.get("token") or pdata.get("solution")
-            if token:
-                log.info(f"[CAPTCHA] Solved after {(attempt + 1) * 3}s")
-                return token
-            status = pdata.get("status", "pending")
+            status = pdata.get("status", "processing")
+            if status == "ready":
+                token = (pdata.get("solution") or {}).get("gRecaptchaResponse")
+                if token:
+                    log.info(f"[CAPTCHA] Solved after {(attempt + 1) * 3}s")
+                    return token
+                log.error(f"[CAPTCHA] Status ready but no token: {pdata}")
+                return None
+            if status == "failed":
+                log.error(f"[CAPTCHA] Task failed: {pdata}")
+                return None
             log.info(f"[CAPTCHA]   attempt {attempt + 1}/60 – status={status}")
         except Exception as exc:
             log.warning(f"[CAPTCHA]   poll error: {exc}")
@@ -253,25 +266,51 @@ async def claim_drop() -> bool:
                 log.info("[CAPTCHA] hCaptcha detected")
                 discord_notify("🔐 hCaptcha detected – solving via captcha.draxon.one…", color=0xFFFF00)
 
-                # Extract sitekey
-                sitekey: str = await page.evaluate("""() => {
-                    // 1. data-sitekey attribute
-                    const el = document.querySelector('[data-sitekey]');
-                    if (el) return el.getAttribute('data-sitekey');
+                # Extract sitekey — try several methods in order of reliability
+                import re as _re
+                from urllib.parse import urlparse, parse_qs as _parse_qs
+                sitekey: str | None = None
 
-                    // 2. hcaptcha iframe src param
-                    const iframe = document.querySelector('iframe[src*="sitekey="]');
-                    if (iframe) {
-                        try { return new URL(iframe.src).searchParams.get('sitekey'); } catch(e) {}
-                    }
+                # Method 1: UUID pattern in page HTML source (most reliable for
+                # sites that embed the sitekey directly in their JS/HTML)
+                html_src = await page.content()
+                uuid_re = _re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', _re.I)
+                for candidate in uuid_re.findall(html_src):
+                    # Skip all-zero placeholder
+                    if candidate.replace('-', '').replace('0', ''):
+                        sitekey = candidate
+                        log.info(f"[CAPTCHA] sitekey from page source: {sitekey}")
+                        break
 
-                    // 3. Script text search
-                    for (const s of document.querySelectorAll('script')) {
-                        const m = (s.textContent || '').match(/sitekey['":\\s]+([0-9a-f-]{36})/i);
-                        if (m) return m[1];
-                    }
-                    return null;
-                }""")
+                # Method 2: data-sitekey attribute in DOM
+                if not sitekey:
+                    sitekey = await page.evaluate("""() => {
+                        const el = document.querySelector('[data-sitekey]');
+                        if (el) return el.getAttribute('data-sitekey');
+                        const iframe = document.querySelector('iframe[src*="sitekey="]');
+                        if (iframe) {
+                            try { return new URL(iframe.src).searchParams.get('sitekey'); } catch(e) {}
+                        }
+                        for (const s of document.querySelectorAll('script')) {
+                            const m = (s.textContent || '').match(/sitekey['":\\s]+([0-9a-f-]{36})/i);
+                            if (m) return m[1];
+                        }
+                        return null;
+                    }""")
+
+                # Method 3: sitekey= query param in any hcaptcha frame URL
+                if not sitekey:
+                    for frame in page.frames:
+                        if "hcaptcha.com" in frame.url and "sitekey=" in frame.url:
+                            try:
+                                qs = _parse_qs(urlparse(frame.url).query)
+                                sitekey = (qs.get("sitekey") or [None])[0]
+                                if sitekey:
+                                    log.info(f"[CAPTCHA] sitekey from frame URL: {sitekey}")
+                                    break
+                            except Exception:
+                                pass
+
                 log.info(f"[CAPTCHA] Extracted sitekey: {sitekey}")
 
                 if not sitekey:
