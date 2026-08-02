@@ -42,3 +42,8 @@ timeoutMs = 20000
 [nix]
 channel = "stable-25_05"
 packages = ["gitFull", "playwright-driver"]
+
+[userenv]
+
+[userenv.shared]
+DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1533463592270168124/zgSMq2dZxnWf5ouFRW512q0uLr59JqtNODd7WFeY2iBvvMLWAEaFAWA7g3jajrQFDLTy"
