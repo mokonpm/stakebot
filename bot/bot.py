@@ -102,9 +102,10 @@ def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
     if isinstance(data, list):
         data = data[0] if data else {}
 
-    # Try all common field names for the token
+    # Try all known field names Sealify may use for the token
     token = (
-        data.get("token")
+        data.get("solved_token")         # Sealify primary field
+        or data.get("token")
         or data.get("solution")
         or data.get("response")
         or data.get("generated_pass_UUID")
