@@ -22,6 +22,7 @@ from playwright_stealth import Stealth
 CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 SEALIFY_API_BASE    = "https://sealify.xyz/api/v1"
+SEALIFY_HCAPTCHA_URL = f"{SEALIFY_API_BASE}/hcaptcha/create"
 TARGET_URL          = "https://stakecruncher.com"
 COOKIES_FILE        = Path(__file__).parent / "cookies.json"
 MIN_INTERVAL        = 60 * 60   # 60 minutes in seconds
@@ -59,82 +60,60 @@ def discord_notify(message: str, color: int = 0x00FF00) -> None:
         log.warning(f"Discord notify error: {exc}")
 
 
-# ── Captcha solver (Sealify.xyz – exploratory attempt) ────────────────────────
+# ── Captcha solver (Sealify.xyz hCaptcha) ─────────────────────────────────────
 def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
     """
-    Attempt to solve hCaptcha via Sealify.xyz (https://sealify.xyz/docs).
-    Sealify is primarily a Discord joiner/booster service — this is an
-    exploratory attempt to see if it returns a usable captcha token.
+    Solve hCaptcha via the Sealify.xyz dedicated hCaptcha endpoint.
 
-    POST /api/v1/task/create  → { task_id }
-    GET  /api/v1/task/{id}    → { task: { status, captcha_token?, token?, ... } }
+    POST https://sealify.xyz/api/v1/hcaptcha/create
+      → { token / solution / response / ... }
     """
-    log.info(f"[CAPTCHA] Submitting Sealify task  sitekey={sitekey[:12]}…")
+    log.info(f"[CAPTCHA] Submitting to Sealify hCaptcha  sitekey={sitekey[:12]}…")
     try:
         resp = requests.post(
-            f"{SEALIFY_API_BASE}/task/create",
+            SEALIFY_HCAPTCHA_URL,
             headers={
-                "X-API-Key": CAPTCHA_API_KEY,
+                "X-API-Key":    CAPTCHA_API_KEY,
                 "Content-Type": "application/json",
             },
             json={
-                "task_type":   "join",
-                "invite_code": sitekey,
-                "tokens":      [],
-                "solver_mode": "capsolver",
+                "sitekey":    sitekey,
+                "pageurl":    page_url,
+                "solver_type": "solver1",   # general-purpose solver
+                "count":      1,
             },
-            timeout=30,
+            timeout=120,
         )
-        log.info(f"[CAPTCHA] Sealify submit HTTP {resp.status_code}  body={resp.text[:300]!r}")
+        log.info(f"[CAPTCHA] Sealify HTTP {resp.status_code}  body={resp.text[:400]!r}")
+        if resp.status_code != 200:
+            log.error(f"[CAPTCHA] Sealify returned HTTP {resp.status_code} – server error or bad request")
+            return None
         if not resp.text.strip():
-            log.error("[CAPTCHA] Empty response from Sealify – check CAPTCHA_API_KEY")
+            log.error("[CAPTCHA] Empty response – check CAPTCHA_API_KEY")
             return None
         data = resp.json()
     except Exception as exc:
-        log.error(f"[CAPTCHA] Sealify submit error: {exc}")
+        log.error(f"[CAPTCHA] Sealify request error: {exc}")
         return None
 
-    task_id = data.get("task_id")
-    if not task_id:
-        log.error(f"[CAPTCHA] No task_id from Sealify: {data}")
-        return None
+    # Sealify may return a list of results or a single object
+    if isinstance(data, list):
+        data = data[0] if data else {}
 
-    log.info(f"[CAPTCHA] Polling Sealify  task_id={task_id}")
-    # Poll up to ~60 seconds (20 × 3 s)
-    for attempt in range(20):
-        time.sleep(3)
-        try:
-            poll = requests.get(
-                f"{SEALIFY_API_BASE}/task/{task_id}",
-                headers={"X-API-Key": CAPTCHA_API_KEY},
-                timeout=15,
-            )
-            pdata = poll.json()
-            task  = pdata.get("task", {})
-            status = task.get("status", "unknown")
-            log.info(f"[CAPTCHA]   attempt {attempt + 1}/20 – status={status}")
+    # Try all common field names for the token
+    token = (
+        data.get("token")
+        or data.get("solution")
+        or data.get("response")
+        or data.get("generated_pass_UUID")
+        or (data.get("tokens") or [None])[0]
+    )
 
-            if status in ("completed", "stopped", "cancelled"):
-                # Try every field that might carry a captcha token
-                token = (
-                    task.get("captcha_token")
-                    or task.get("hcaptcha_token")
-                    or task.get("token")
-                    or task.get("solution", {}).get("gRecaptchaResponse")
-                )
-                if token:
-                    log.info(f"[CAPTCHA] Sealify returned a token ✅")
-                    return token
-                log.warning(f"[CAPTCHA] Sealify task done but no captcha token: {task}")
-                return None
+    if token:
+        log.info(f"[CAPTCHA] Sealify solved ✅  token={str(token)[:30]}…")
+        return str(token)
 
-            if status == "failed":
-                log.error(f"[CAPTCHA] Sealify task failed: {task}")
-                return None
-        except Exception as exc:
-            log.warning(f"[CAPTCHA]   poll error: {exc}")
-
-    log.error("[CAPTCHA] Sealify polling timed out")
+    log.error(f"[CAPTCHA] Sealify returned no token: {data}")
     return None
 
 
@@ -313,7 +292,7 @@ async def claim_drop() -> bool:
                 # fallback is kept for completeness but may not work for sites
                 # that require an authenticated session to show the challenge.
                 if not token:
-                    log.warning("[CAPTCHA] Native auto-complete timed out – trying DraxonSolver …")
+                    log.warning("[CAPTCHA] Native auto-complete timed out – trying Sealify …")
                     import re as _re
                     from urllib.parse import urlparse, parse_qs as _parse_qs
                     sitekey: str | None = None
@@ -485,7 +464,7 @@ async def main() -> None:
     log.info("║   StakeCruncher Drop Claimer  v1.0           ║")
     log.info("╚══════════════════════════════════════════════╝")
     log.info(f"  Interval : {MIN_INTERVAL//60}–{MAX_INTERVAL//60} minutes (random)")
-    log.info(f"  Captcha  : captcha.draxon.one")
+    log.info(f"  Captcha  : sealify.xyz")
     log.info(f"  Cookies  : {COOKIES_FILE}")
     log.info(f"  Discord  : {'enabled' if DISCORD_WEBHOOK_URL else 'disabled'}")
 
