@@ -21,6 +21,7 @@ from playwright_stealth import Stealth
 # ── Config ────────────────────────────────────────────────────────────────────
 CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
+PROXY_URL           = os.environ.get("PROXY_URL", "")
 SEALIFY_API_BASE    = "https://sealify.xyz/api/v1"
 SEALIFY_HCAPTCHA_URL = f"{SEALIFY_API_BASE}/hcaptcha/create"
 TARGET_URL          = "https://stakecruncher.com"
@@ -80,6 +81,7 @@ def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
                 "sitekey":    sitekey,
                 "pageurl":    page_url,
                 "solver_type": "solver1",   # general-purpose solver
+                "proxy":      PROXY_URL,
                 "count":      1,
             },
             timeout=120,
