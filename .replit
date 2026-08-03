@@ -47,3 +47,4 @@ packages = ["gitFull", "playwright-driver"]
 
 [userenv.shared]
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1533463592270168124/zgSMq2dZxnWf5ouFRW512q0uLr59JqtNODd7WFeY2iBvvMLWAEaFAWA7g3jajrQFDLTy"
+PROXY_URL = "http://b84704167e904f65972abfca02fd4ced:8ba6353bfeb5b9a5c23093ef57a9d453@resi-gb.vaultproxies.com:80"
