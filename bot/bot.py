@@ -21,7 +21,7 @@ from playwright_stealth import Stealth
 # ── Config ────────────────────────────────────────────────────────────────────
 CAPTCHA_API_KEY     = os.environ.get("CAPTCHA_API_KEY", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-CAPTCHA_API_BASE    = "https://captcha.draxon.one/v1"
+SEALIFY_API_BASE    = "https://sealify.xyz/api/v1"
 TARGET_URL          = "https://stakecruncher.com"
 COOKIES_FILE        = Path(__file__).parent / "cookies.json"
 MIN_INTERVAL        = 60 * 60   # 60 minutes in seconds
@@ -59,76 +59,82 @@ def discord_notify(message: str, color: int = 0x00FF00) -> None:
         log.warning(f"Discord notify error: {exc}")
 
 
-# ── Captcha solver (draxon.one / NopeCHA-compatible) ──────────────────────────
+# ── Captcha solver (Sealify.xyz – exploratory attempt) ────────────────────────
 def solve_hcaptcha(sitekey: str, page_url: str) -> "str | None":
     """
-    Submit an hCaptcha task to captcha.draxon.one (DraxonSolver v1 API) and
-    poll for the token.  Returns the h-captcha-response token string, or None.
+    Attempt to solve hCaptcha via Sealify.xyz (https://sealify.xyz/docs).
+    Sealify is primarily a Discord joiner/booster service — this is an
+    exploratory attempt to see if it returns a usable captcha token.
 
-    API docs: https://captcha.draxon.one/docs
-      POST /v1/tasks          → { taskId }
-      GET  /v1/tasks/{id}     → { status, solution.gRecaptchaResponse }
+    POST /api/v1/task/create  → { task_id }
+    GET  /api/v1/task/{id}    → { task: { status, captcha_token?, token?, ... } }
     """
-    log.info(f"[CAPTCHA] Submitting hCaptcha task  sitekey={sitekey[:12]}…")
+    log.info(f"[CAPTCHA] Submitting Sealify task  sitekey={sitekey[:12]}…")
     try:
         resp = requests.post(
-            f"{CAPTCHA_API_BASE}/tasks",
+            f"{SEALIFY_API_BASE}/task/create",
+            headers={
+                "X-API-Key": CAPTCHA_API_KEY,
+                "Content-Type": "application/json",
+            },
             json={
-                "clientKey": CAPTCHA_API_KEY,
-                "task": {
-                    "type":        "HcaptchaTaskProxyless",
-                    "websiteURL":  page_url,
-                    "websiteKey":  sitekey,
-                    "isInvisible": True,
-                },
+                "task_type":   "join",
+                "invite_code": sitekey,
+                "tokens":      [],
+                "solver_mode": "capsolver",
             },
             timeout=30,
         )
-        log.info(f"[CAPTCHA] Submit HTTP {resp.status_code}  body={resp.text[:300]!r}")
+        log.info(f"[CAPTCHA] Sealify submit HTTP {resp.status_code}  body={resp.text[:300]!r}")
         if not resp.text.strip():
-            log.error("[CAPTCHA] Empty response from API – check CAPTCHA_API_KEY")
+            log.error("[CAPTCHA] Empty response from Sealify – check CAPTCHA_API_KEY")
             return None
         data = resp.json()
     except Exception as exc:
-        log.error(f"[CAPTCHA] Submit error: {exc}")
+        log.error(f"[CAPTCHA] Sealify submit error: {exc}")
         return None
 
-    if data.get("errorId", 0) != 0:
-        log.error(f"[CAPTCHA] API error: {data}")
-        return None
-
-    task_id = data.get("taskId")
+    task_id = data.get("task_id")
     if not task_id:
-        log.error(f"[CAPTCHA] No taskId in response: {data}")
+        log.error(f"[CAPTCHA] No task_id from Sealify: {data}")
         return None
 
-    log.info(f"[CAPTCHA] Polling  taskId={task_id}")
-    # Poll up to 3 minutes (60 × 3 s)
-    for attempt in range(60):
+    log.info(f"[CAPTCHA] Polling Sealify  task_id={task_id}")
+    # Poll up to ~60 seconds (20 × 3 s)
+    for attempt in range(20):
         time.sleep(3)
         try:
             poll = requests.get(
-                f"{CAPTCHA_API_BASE}/tasks/{task_id}",
-                params={"clientKey": CAPTCHA_API_KEY},
+                f"{SEALIFY_API_BASE}/task/{task_id}",
+                headers={"X-API-Key": CAPTCHA_API_KEY},
                 timeout=15,
             )
             pdata = poll.json()
-            status = pdata.get("status", "processing")
-            if status == "ready":
-                token = (pdata.get("solution") or {}).get("gRecaptchaResponse")
+            task  = pdata.get("task", {})
+            status = task.get("status", "unknown")
+            log.info(f"[CAPTCHA]   attempt {attempt + 1}/20 – status={status}")
+
+            if status in ("completed", "stopped", "cancelled"):
+                # Try every field that might carry a captcha token
+                token = (
+                    task.get("captcha_token")
+                    or task.get("hcaptcha_token")
+                    or task.get("token")
+                    or task.get("solution", {}).get("gRecaptchaResponse")
+                )
                 if token:
-                    log.info(f"[CAPTCHA] Solved after {(attempt + 1) * 3}s")
+                    log.info(f"[CAPTCHA] Sealify returned a token ✅")
                     return token
-                log.error(f"[CAPTCHA] Status ready but no token: {pdata}")
+                log.warning(f"[CAPTCHA] Sealify task done but no captcha token: {task}")
                 return None
+
             if status == "failed":
-                log.error(f"[CAPTCHA] Task failed: {pdata}")
+                log.error(f"[CAPTCHA] Sealify task failed: {task}")
                 return None
-            log.info(f"[CAPTCHA]   attempt {attempt + 1}/60 – status={status}")
         except Exception as exc:
             log.warning(f"[CAPTCHA]   poll error: {exc}")
 
-    log.error("[CAPTCHA] Timed out after 3 minutes")
+    log.error("[CAPTCHA] Sealify polling timed out")
     return None
 
 

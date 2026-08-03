@@ -1,6 +1,6 @@
 # StakeCruncher Drop Claimer
 
-Automated bot that claims the daily drop on stakecruncher.com every 60–80 minutes, solves hCaptcha via captcha.draxon.one, banks the reward, and notifies Discord.
+Automated bot that claims the daily drop on stakecruncher.com every 60–80 minutes, attempts hCaptcha solving via Sealify.xyz, banks the reward, and notifies Discord.
 
 ## Run & Operate
 
@@ -41,7 +41,7 @@ Python bot (`bot/bot.py`) that:
 
 ## User preferences
 
-- Captcha solving service: captcha.draxon.one (NopeCHA-compatible API)
+- Captcha solving service: Sealify.xyz (`SEALIFY_API_BASE = https://sealify.xyz/api/v1`)
 - Multiplier strategy: highest available (auto-selected by site animation)
 - Discord notifications: webhook only
 
